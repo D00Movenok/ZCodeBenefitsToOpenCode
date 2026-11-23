@@ -235,7 +235,7 @@ export interface StartPlanBalance {
 }
 
 // The balance endpoint delivers unit counts as numbers or numeric strings.
-function parseUnits(value: any): number | undefined {
+export function parseUnits(value: any): number | undefined {
   if (typeof value === "number" && Number.isFinite(value)) return value
   if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) return Number(value)
   return undefined

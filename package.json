@@ -1,6 +1,6 @@
 {
  "name": "@d00movenok/ZCodeBenefitsToOpenCode",
- "version": "1.0.0",
+ "version": "1.2.0",
  "description": "Z.AI Start Plan for opencode: ZCode desktop wire format (auth, system, headers), z.ai OAuth login, dynamic gift-model catalog, promo ticker",
  "keywords": [
   "opencode-plugin",

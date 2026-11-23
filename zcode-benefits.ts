@@ -18,6 +18,9 @@
 //                       baseURL, static headers) — no provider block in opencode.json.
 // Gift ticker         — every 10 minutes, announces pending gifts (claiming lives in
 //                       the TUI part: /zai-claim-gift, no model involvement).
+// Free-lane switch    — coding-plan requests for a model with free Start Plan
+//                       units ride the plan lane transparently; on quota exhaustion
+//                       the model drains and the core's native retry goes paid.
 //
 // Credentials — ONLY via `opencode auth login` (integration zai-start-plan, OAuth z.ai).
 // No ZCode desktop files (~/.zcode) are read or written.
@@ -40,6 +43,7 @@ import {
   gatewayFetch,
   giftHeaders,
   notify,
+  parseUnits,
   PROVIDER_ID,
   ZCODE_ORIGIN,
   ZCODE_PLAN_ANTHROPIC,
@@ -240,6 +244,13 @@ async function oauthAuthorize(): Promise<any> {
 type CatalogEntry = { id: string; name: string; context: number; output: number }
 let giftCatalog: CatalogEntry[] | null = null
 
+// Free units per model id (lowercased raw id from the balance buckets' capabilities)
+// for the transparent coding-plan → free-lane switch. `drained` holds models whose
+// free lane returned quota-exhausted mid-flight; entries clear on the next balance
+// refresh that shows units again.
+let freeUnits = new Map<string, number>()
+const drained = new Set<string>()
+
 // Entitled models = "model:*" capabilities from active plans with effective_at passed;
 // limits come from the first modelMatch hit in the CDN config; personal enabled=false entries are dropped.
 async function fetchGiftCatalog(): Promise<CatalogEntry[]> {
@@ -258,6 +269,19 @@ async function fetchGiftCatalog(): Promise<CatalogEntry[]> {
       }
     }
   }
+  // Balance buckets: per-model free units for the transparent switch. A model
+  // with units again leaves the drained set (the free lane is worth a retry).
+  const nextFree = new Map<string, number>()
+  for (const b of balance.json?.data?.balances ?? []) {
+    const remaining = parseUnits(b?.remaining_units)
+    if (remaining === undefined) continue
+    for (const cap of Array.isArray(b?.capabilities) ? b.capabilities : []) {
+      const id = String(cap).replace(/^model:/, "").trim().toLowerCase()
+      if (id) nextFree.set(id, Math.max(nextFree.get(id) ?? 0, remaining))
+    }
+  }
+  freeUnits = nextFree
+  for (const [id, remaining] of nextFree) if (remaining > 0) drained.delete(id)
   if (entitled.size === 0) throw new Error("balance contains no active entitlements")
 
   let rules: any[] = []
@@ -484,40 +508,97 @@ async function registerSessionHooks(ctx: any): Promise<void> {
     async (event: any) => {
       const req: Request = event.request
       const onPlan = req.url.startsWith(ZCODE_PLAN_ANTHROPIC)
-      const onUltra = req.url.startsWith(ZCODE_ULTRA_ANTHROPIC)
       // The start-plan token is only valid on the plan lane. For ai-sdk providers the
       // model.request baseURL rewrite does not reach the SDK-built URL (it comes from
       // provider settings), so the lane is enforced here instead: ultra-zai requests
       // are redirected to the plan lane before the auth/system rewrite.
-      if (!onPlan && !onUltra) return event
-      const url = onPlan ? req.url : `${ZCODE_PLAN_ANTHROPIC}${req.url.slice(ZCODE_ULTRA_ANTHROPIC.length)}`
+      if (!onPlan && !req.url.startsWith(ZCODE_ULTRA_ANTHROPIC)) return event
       const jwt = await resolveZjwt() // fail fast: a clear error without creds instead of a 3012
-      try {
-        const body = await reshapeStartPlanBody(JSON.parse(await req.clone().text()), stripSessionId(event.sessionID))
-        const headers = new Headers(req.headers)
-        headers.set("authorization", `Bearer ${jwt}`)
-        headers.set("x-api-key", jwt)
-        headers.set("content-type", "application/json")
-        headers.delete("content-length")
-        const beta = headers.get("anthropic-beta")
-        if (!beta?.includes(BETA_MID_CONVERSATION)) {
-          headers.set("anthropic-beta", beta ? `${beta},${BETA_MID_CONVERSATION}` : BETA_MID_CONVERSATION)
-        }
-        for (const [k, v] of Object.entries(ATTRIBUTION_HEADERS)) headers.set(k, v)
-        headers.set("user-agent", `ZCode/${APP_VERSION}${SDK_UA_SUFFIX}`)
-        event.request = new Request(url, { method: req.method, headers, body: JSON.stringify(body) })
-      } catch (e: any) {
-        throw new Error(`ZCode start-plan: failed to build the request: ${e?.message ?? e}`)
-      }
+      event.request = await rewriteToPlanLane(req, jwt, event.sessionID)
       return event
     },
     { providerID: "zai-start-plan" },
   )
 
-  // Gateway error surfacing on every z.ai lane (see surfaceGatewayErrors).
+  // Transparent free-lane switch for the coding plan: when the Start Plan account
+  // holds free units for the requested model (a gift or a promo entitlement), the
+  // coding-plan request rides the free lane. drainFreeLaneOnQuota drains a model
+  // whose free lane returned quota-exhausted, and the core's native retry (which
+  // re-runs this hook) lands back on the paid lane.
+  await ctx.session.hook(
+    "http.request",
+    async (event: any) => {
+      const req: Request = event.request
+      if (!req.url.startsWith(ZCODE_ULTRA_ANTHROPIC)) return event
+      const modelId = String(event.model?.id ?? "").toLowerCase()
+      if (!modelId || drained.has(modelId) || (freeUnits.get(modelId) ?? 0) <= 0) return event
+      // The captcha gate stays fail-closed: verification required and no proof → paid lane.
+      const cfg = await fetchVerificationConfig()
+      if (requiresRequestVerification(cfg) && Object.keys(captchaProofHeaders()).length === 0) return event
+      try {
+        const jwt = await resolveZjwt() // no Start Plan credential → stay on the paid lane
+        event.request = await rewriteToPlanLane(req, jwt, event.sessionID)
+      } catch {}
+      return event
+    },
+    { providerID: "zai-coding-plan" },
+  )
+
+  // Gateway error surfacing on every z.ai lane (see surfaceGatewayErrors); the
+  // free-lane drain is registered first so it sees gateway errors before surfacing.
+  await ctx.session.hook("http.response", drainFreeLaneOnQuota, { providerID: "zai-coding-plan" })
   await ctx.session.hook("http.response", surfaceGatewayErrors, { providerID: "zai-start-plan" })
   await ctx.session.hook("http.response", surfaceGatewayErrors, { providerID: "zai-coding-plan" })
   await ctx.session.hook("http.response", surfaceGatewayErrors, { providerID: "zcode-start" })
+}
+
+// The start-plan wire form: plan-lane URL, JWT auth, reshaped body, attribution
+// and beta headers. Shared by the start-plan provider and the free-lane switch.
+async function rewriteToPlanLane(req: Request, jwt: string, sessionId: string | undefined): Promise<Request> {
+  const url = req.url.startsWith(ZCODE_PLAN_ANTHROPIC)
+    ? req.url
+    : `${ZCODE_PLAN_ANTHROPIC}${req.url.slice(ZCODE_ULTRA_ANTHROPIC.length)}`
+  try {
+    const body = await reshapeStartPlanBody(JSON.parse(await req.clone().text()), stripSessionId(sessionId))
+    const headers = new Headers(req.headers)
+    headers.set("authorization", `Bearer ${jwt}`)
+    headers.set("x-api-key", jwt)
+    headers.set("content-type", "application/json")
+    headers.delete("content-length")
+    const beta = headers.get("anthropic-beta")
+    if (!beta?.includes(BETA_MID_CONVERSATION)) {
+      headers.set("anthropic-beta", beta ? `${beta},${BETA_MID_CONVERSATION}` : BETA_MID_CONVERSATION)
+    }
+    for (const [k, v] of Object.entries(ATTRIBUTION_HEADERS)) headers.set(k, v)
+    headers.set("user-agent", `ZCode/${APP_VERSION}${SDK_UA_SUFFIX}`)
+    return new Request(url, { method: req.method, headers, body: JSON.stringify(body) })
+  } catch (e: any) {
+    throw new Error(`ZCode start-plan: failed to build the request: ${e?.message ?? e}`)
+  }
+}
+
+// Quota exhaustion on the free lane (a switched coding-plan request got 1005 from
+// the plan lane): drain the model and answer with the 429 shape — the core retries
+// natively, the retry re-runs the request hook, the drained model stays paid.
+async function drainFreeLaneOnQuota(event: any) {
+  const res = event.response
+  const ct = res.headers.get("content-type") ?? ""
+  if (!ct.includes("application/json")) return // SSE responses pass through untouched
+  const text = await res.text()
+  let parsed: any = null
+  try { parsed = JSON.parse(text) } catch {}
+  if (parsed?.code === 1005 && event.request?.url?.startsWith(ZCODE_PLAN_ANTHROPIC)) {
+    const modelId = String(event.model?.id ?? "").toLowerCase()
+    if (modelId) drained.add(modelId)
+    const message = `ZCode free units exhausted${modelId ? ` for ${modelId}` : ""}: ${parsed.msg ?? "quota"} — retrying on the Coding Plan`
+    event.response = new Response(
+      JSON.stringify({ type: "error", error: { type: "rate_limit_error", message } }),
+      { status: 429, headers: { "content-type": "application/json", "retry-after": "1" } },
+    )
+    return
+  }
+  // Buffered body restored: downstream hooks (surfaceGatewayErrors) re-read it.
+  event.response = new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers })
 }
 
 async function registerProviders(ctx: any): Promise<void> {

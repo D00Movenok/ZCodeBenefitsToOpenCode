@@ -1,5 +1,5 @@
-// tui.tsx — TUI part of zcode-benefits: client-side /zai-* commands and the
-// sidebar usage-limit cards.
+// tui.tsx — TUI part of zcode-benefits: client-side /zai-* commands, the
+// gift-availability banner, the free-tokens card and the usage-limit cards.
 //
 // The TUI auto-loads this part from the installed package (the server side
 // advertises features.tui, so no tui.json changes are needed). The commands
@@ -24,6 +24,7 @@ import {
   PROVIDER_ID,
   reportCampaignAction,
   type CodingPlanWindow,
+  type GiftClaim,
   type StartPlanBalance,
 } from "./shared.ts"
 import { captchaProofHeaders, startCaptchaVerification } from "./captcha.ts"
@@ -66,22 +67,101 @@ function errorMessage(e: any): string {
   return String(e?.message ?? e ?? "unknown error")
 }
 
-// ── sidebar usage-limit cards ──
-// One card per z.ai plan, shown only while a model of that plan is selected.
-// Coding Plan: five-hour / weekly windows from the monitor quota endpoint —
-// credit-metered (CREDIT_LIMIT) or token-metered (TOKENS_LIMIT) by plan level.
-// Start Plan: remaining tokens per entitlement bucket (per model group).
+// ── sidebar: gift-availability banner, free-tokens card and usage-limit cards ──
+// The banner shows whenever pending gifts exist, regardless of the selected
+// model; it polls the same deliveries the server ticker announces (announce
+// only, claiming stays in /zai-claim-gift). The free-tokens card shows the
+// Start Plan balance buckets while a z.ai plan model is selected — the
+// transparent free-lane switch spends them even on coding-plan models.
+// Coding Plan limits card: five-hour / weekly windows from the monitor quota
+// endpoint — credit-metered (CREDIT_LIMIT) or token-metered (TOKENS_LIMIT) by
+// plan level — shown only while a Coding Plan model is selected.
 
 interface CodingPlanState {
   windows: CodingPlanWindow[]
   error?: string
 }
-interface StartPlanState {
-  balances: StartPlanBalance[]
-  error?: string
-}
 
 const POLL_INTERVAL_MS = 5 * 60 * 1000
+
+// Gift banner state, shared with /zai-check-gift and /zai-claim-gift so the
+// banner updates right after a manual check or claim, not on the next poll.
+const [giftStore, setGiftStore] = createStore({ claims: [] as GiftClaim[] })
+
+// Errors keep the last state: a flaky network must not blink the banner.
+async function pollGifts(context: any): Promise<void> {
+  try {
+    const claims = await fetchGiftClaims(await oauthToken(context), await deviceMid())
+    setGiftStore({ claims })
+  } catch {}
+}
+
+function GiftCard(props: { context: any }) {
+  createEffect(
+    on(
+      () => props.context,
+      () => {
+        void pollGifts(props.context)
+        const interval = setInterval(() => void pollGifts(props.context), POLL_INTERVAL_MS)
+        onCleanup(() => clearInterval(interval))
+      },
+      { defer: false },
+    ),
+  )
+  return (
+    <Show when={giftStore.claims.length > 0}>
+      <box>
+        <text fg={props.context.theme.text.base}>🎁 Z.AI gifts available 🎁</text>
+      </box>
+    </Show>
+  )
+}
+
+// Free-tokens card: Start Plan balance buckets (gifts/promos), visible with any
+// selected model. Hidden while nothing was fetched; errors keep the last state.
+const [freeStore, setFreeStore] = createStore({ balances: [] as StartPlanBalance[] })
+
+async function pollFreeUnits(context: any): Promise<void> {
+  try {
+    const balances = await fetchStartPlanBalances(await oauthToken(context), await deviceMid())
+    setFreeStore({ balances })
+  } catch {}
+}
+
+function FreeTokensCard(props: { context: any }) {
+  const selected = createMemo(() => props.context.ui.model.current())
+  const providerID = () => selected()?.providerID
+  createEffect(
+    on(
+      () => props.context,
+      () => {
+        void pollFreeUnits(props.context)
+        const interval = setInterval(() => void pollFreeUnits(props.context), POLL_INTERVAL_MS)
+        onCleanup(() => clearInterval(interval))
+      },
+      { defer: false },
+    ),
+  )
+  return (
+    <Show when={(providerID() === "zai-coding-plan" || providerID() === "zai-start-plan") && freeStore.balances.length > 0}>
+      <box>
+        <text fg={props.context.theme.text.base}>
+          <b>Free Tokens</b>
+        </text>
+        <For each={freeStore.balances}>
+          {(b) => {
+            const label = b.showName || b.capabilities.join(", ") || "Entitlement"
+            const left =
+              b.remaining !== undefined
+                ? `${formatTokens(b.remaining)} / ${formatTokens(b.total)} tokens`
+                : `${formatTokens(b.used)} used`
+            return <text fg={props.context.theme.text.muted}>{label}: {left}{expiryText(b.expiresAt)}</text>
+          }}
+        </For>
+      </box>
+    </Show>
+  )
+}
 
 function formatTokens(value: number | undefined): string {
   return value === undefined ? "—" : value.toLocaleString("en-US")
@@ -137,21 +217,14 @@ function LimitsCard(props: { context: any }) {
 
   const [state, setState] = createStore({
     coding: null as CodingPlanState | null,
-    start: null as StartPlanState | null,
   })
 
-  const refresh = async (provider: string | undefined) => {
+  const refresh = async () => {
     try {
-      if (provider === "zai-coding-plan") {
-        const windows = await fetchCodingPlanQuota(await apiKey(props.context))
-        setState("coding", { windows })
-      } else if (provider === "zai-start-plan") {
-        const balances = await fetchStartPlanBalances(await oauthToken(props.context), await deviceMid())
-        setState("start", { balances })
-      }
+      const windows = await fetchCodingPlanQuota(await apiKey(props.context))
+      setState("coding", { windows })
     } catch (e: any) {
-      if (provider === "zai-coding-plan") setState("coding", { windows: [], error: errorMessage(e) })
-      if (provider === "zai-start-plan") setState("start", { balances: [], error: errorMessage(e) })
+      setState("coding", { windows: [], error: errorMessage(e) })
     }
   }
 
@@ -159,10 +232,10 @@ function LimitsCard(props: { context: any }) {
     on(
       providerID,
       (provider) => {
-        setState({ coding: null, start: null })
-        if (provider !== "zai-coding-plan" && provider !== "zai-start-plan") return
-        void refresh(provider)
-        const interval = setInterval(() => void refresh(provider), POLL_INTERVAL_MS)
+        setState({ coding: null })
+        if (provider !== "zai-coding-plan") return
+        void refresh()
+        const interval = setInterval(() => void refresh(), POLL_INTERVAL_MS)
         onCleanup(() => clearInterval(interval))
       },
       { defer: false },
@@ -170,48 +243,19 @@ function LimitsCard(props: { context: any }) {
   )
 
   return (
-    <Show when={providerID() === "zai-coding-plan" || providerID() === "zai-start-plan"}>
+    <Show when={providerID() === "zai-coding-plan"}>
       <box>
-        <Show
-          when={providerID() === "zai-coding-plan"}
-          fallback={
-            <box>
-              <text fg={theme.text.base}>
-                <b>Start Plan</b>
-              </text>
-              <Show when={state.start} fallback={<text fg={theme.text.muted}>Loading limits…</text>}>
-                {(s) => (
-                  <Show when={!s().error} fallback={<text fg={theme.text.muted}>{s().error}</text>}>
-                    <For each={s().balances}>
-                      {(b) => {
-                        const label = b.showName || b.capabilities.join(", ") || "Entitlement"
-                        const left =
-                          b.remaining !== undefined
-                            ? `${formatTokens(b.remaining)} / ${formatTokens(b.total)} tokens`
-                            : `${formatTokens(b.used)} used`
-                        return <text fg={theme.text.muted}>{label}: {left}{expiryText(b.expiresAt)}</text>
-                      }}
-                    </For>
-                  </Show>
-                )}
-              </Show>
-            </box>
-          }
-        >
-          <box>
-            <text fg={theme.text.base}>
-              <b>Coding Plan</b>
-            </text>
-            <Show when={state.coding} fallback={<text fg={theme.text.muted}>Loading limits…</text>}>
-              {(s) => (
-                <Show when={!s().error} fallback={<text fg={theme.text.muted}>{s().error}</text>}>
-                  <For each={s().windows}>
-                    {(w) => <text fg={theme.text.muted}>{limitRow(w)}</text>}
-                  </For>
-                </Show>
-              )}
+        <text fg={theme.text.base}>
+          <b>Coding Plan</b>
+        </text>
+        <Show when={state.coding} fallback={<text fg={theme.text.muted}>Loading limits…</text>}>
+          {(s) => (
+            <Show when={!s().error} fallback={<text fg={theme.text.muted}>{s().error}</text>}>
+              <For each={s().windows}>
+                {(w) => <text fg={theme.text.muted}>{limitRow(w)}</text>}
+              </For>
             </Show>
-          </box>
+          )}
         </Show>
       </box>
     </Show>
@@ -224,6 +268,7 @@ async function checkFlow(context: any): Promise<void> {
   const jwt = await oauthToken(context)
   const mid = await deviceMid()
   const claims = await fetchGiftClaims(jwt, mid)
+  setGiftStore({ claims })
   await ui(context).dialog.alert({
     title: claims.length > 0 ? `Z.AI gifts (${claims.length})` : "Z.AI gifts",
     message:
@@ -237,6 +282,7 @@ async function claimFlow(context: any): Promise<void> {
   const jwt = await oauthToken(context)
   const mid = await deviceMid()
   const claims = await fetchGiftClaims(jwt, mid)
+  setGiftStore({ claims })
   if (claims.length === 0) {
     await ui(context).dialog.alert({ title: "Z.AI gifts", message: "No pending gifts to claim." })
     return
@@ -278,6 +324,9 @@ async function claimFlow(context: any): Promise<void> {
     title: "Z.AI gifts — claim results",
     message: lines.join("\n") + "\n\nRun /zai-check-gift or restart to see the new plan under zai-start-plan/*.",
   })
+  // Re-check: claimed gifts drop off the banner, leftovers (failed/captcha
+  // timeouts) stay visible.
+  void pollGifts(context)
 }
 
 export default {
@@ -285,7 +334,13 @@ export default {
   setup: async (context: any) => {
     context.ui.slot({
       append: "sidebar.content",
-      render: () => <LimitsCard context={context} />,
+      render: () => (
+        <>
+          <GiftCard context={context} />
+          <FreeTokensCard context={context} />
+          <LimitsCard context={context} />
+        </>
+      ),
     })
     context.keymap.layer(() => ({
       mode: "global",
