@@ -15,7 +15,7 @@ export const ZCODE_PLAN_ANTHROPIC = `${ZCODE_ORIGIN}/api/v1/zcode-plan/anthropic
 export const ZCODE_ULTRA_ANTHROPIC = `${ZCODE_ORIGIN}/api/v1/ultra-zai/anthropic/v1`
 export const AISDK_ANTHROPIC = "aisdk:@ai-sdk/anthropic"
 export const PROVIDER_ID = "zai-start-plan"
-export const APP_VERSION = "3.17.2"
+export const APP_VERSION = "4.2.0"
 
 // Verbatim copy of options.headers for both providers from the former opencode.json provider block.
 export const CONFIG_HEADERS: Record<string, string> = {

@@ -136,6 +136,10 @@ project (not shipped in this repo); the fork sources (v2.2.5) live there under
   files, then `opencode plugin add github:D00Movenok/ZCodeBenefitsToOpenCode`.
 - A plain git spec tracks the default branch (update checks every 24 h); only
   a full 40-hex commit SHA pin is immutable.
-- `APP_VERSION` is the impersonated desktop client version — bump it only
-  when the gateway starts expecting a newer client, and check the frozen
-  stealth UA literal separately.
+- `APP_VERSION` is the impersonated desktop client version, for every lane —
+  bump it when the gateway starts expecting a newer client, and check the
+  frozen stealth UA literal separately. The server targets gift deliveries
+  by `X-ZCode-App-Version` and answers an outdated one with `code=0` and no
+  deliveries, so a stale value shows up as "no gifts" long before any other
+  lane fails. Confirm with a live `marketing/touch` GET: same request, only
+  `X-ZCode-App-Version` changed.
